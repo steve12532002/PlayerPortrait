@@ -6,6 +6,31 @@
 
 using namespace DirectX;
 
+// ---------------------------------------------------------------------------
+// 診斷記錄：每個項目最多每 5 秒記一次，總共最多 300 行，避免記錄檔膨脹
+// ---------------------------------------------------------------------------
+namespace Diag
+{
+	inline std::unordered_map<std::string, std::chrono::steady_clock::time_point> g_last;
+	inline int g_lines = 0;
+
+	template <class... Args>
+	void Log(const std::string& a_key, std::format_string<Args...> a_fmt, Args&&... a_args)
+	{
+		if (!Settings::GetSingleton()->debugLog || g_lines >= 300) {
+			return;
+		}
+		const auto now = std::chrono::steady_clock::now();
+		auto it = g_last.find(a_key);
+		if (it != g_last.end() && now - it->second < std::chrono::seconds(5)) {
+			return;
+		}
+		g_last[a_key] = now;
+		++g_lines;
+		logger::info("[diag:{}] {}", a_key, std::format(a_fmt, std::forward<Args>(a_args)...));
+	}
+}
+
 namespace
 {
 	// ---- BSGraphics 頂點描述（Skyrim SE/AE 的 64-bit vertexDesc） ----
@@ -41,6 +66,11 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE HookedPresent(IDXGISwapChain* a_swapChain, UINT a_syncInterval, UINT a_flags)
 	{
+		static bool first = true;
+		if (first) {
+			first = false;
+			logger::info("First Present call received (swapchain {:p})", static_cast<void*>(a_swapChain));
+		}
 		if ((a_flags & DXGI_PRESENT_TEST) == 0) {
 			PortraitRenderer::GetSingleton()->OnPresent(a_swapChain);
 		}
@@ -148,6 +178,9 @@ bool PortraitRenderer::Install()
 	DXGI_SWAP_CHAIN_DESC scDesc{};
 	if (SUCCEEDED(swapChain_->GetDesc(&scDesc))) {
 		window_ = scDesc.OutputWindow;
+		logger::info("Swapchain {:p}: {}x{} format {} buffers {} windowed {}",
+			static_cast<void*>(swapChain_), scDesc.BufferDesc.Width, scDesc.BufferDesc.Height,
+			static_cast<int>(scDesc.BufferDesc.Format), scDesc.BufferCount, scDesc.Windowed);
 	}
 
 	if (!CreateResources()) {
@@ -370,11 +403,12 @@ void PortraitRenderer::HandleToggleKey()
 	keyWasDown_ = down;
 }
 
-bool PortraitRenderer::ShouldShow() const
+bool PortraitRenderer::ShouldShow()
 {
 	auto ui = RE::UI::GetSingleton();
 	auto player = RE::PlayerCharacter::GetSingleton();
 	if (!ui || !player || !player->Is3DLoaded()) {
+		hideReason_ = "player 3D not loaded";
 		return false;
 	}
 
@@ -383,6 +417,7 @@ bool PortraitRenderer::ShouldShow() const
 	static const RE::BSFixedString hudMenu{ RE::HUDMenu::MENU_NAME };
 
 	if (ui->IsMenuOpen(loadingMenu) || ui->IsMenuOpen(mainMenu)) {
+		hideReason_ = "loading/main menu open";
 		return false;
 	}
 	// 設定選單開啟中：強制顯示以便即時預覽
@@ -390,9 +425,11 @@ bool PortraitRenderer::ShouldShow() const
 		return true;
 	}
 	if (!ui->IsMenuOpen(hudMenu)) {
+		hideReason_ = "HUD menu not open";
 		return false;
 	}
 	if (Settings::GetSingleton()->hideWhenPaused && ui->GameIsPaused()) {
+		hideReason_ = "game paused";
 		return false;
 	}
 	return true;
@@ -401,19 +438,28 @@ bool PortraitRenderer::ShouldShow() const
 void PortraitRenderer::OnPresent(IDXGISwapChain* a_swapChain)
 {
 	if (a_swapChain != swapChain_) {
+		Diag::Log("swapchain", "Present on a different swapchain {:p} (ours {:p}) - skipped",
+			static_cast<void*>(a_swapChain), static_cast<void*>(swapChain_));
 		return;
 	}
 
 	const auto settings = Settings::GetSingleton();
 	if (!settings->enabled) {
+		Diag::Log("state", "disabled in settings");
 		return;
 	}
 
 	HandleToggleKey();
 	const bool previewing = std::chrono::steady_clock::now() < menuActiveUntil_;
-	if ((!visible_ && !previewing) || !ShouldShow()) {
+	if (!visible_ && !previewing) {
+		Diag::Log("state", "hidden by hotkey (press the toggle hotkey to show)");
 		return;
 	}
+	if (!ShouldShow()) {
+		Diag::Log("state", "not shown: {}", hideReason_);
+		return;
+	}
+	Diag::Log("state", "showing (previewing={}, hasContent={})", previewing, hasContent_);
 
 	D3D11StateBackup backup(context_);
 
@@ -506,12 +552,14 @@ bool PortraitRenderer::Collect(bool& a_changed)
 	items_.clear();
 	faceSource_ = nullptr;
 	faceSourceVerts_ = 0;
+	stats_ = {};
 	++tick_;
 
 	auto player = RE::PlayerCharacter::GetSingleton();
 	auto root = player ? player->Get3D1(false) : nullptr;  // 一律取第三人稱模型，第一人稱時也有臉與裝備
 	auto rootNode = root ? root->AsNode() : nullptr;
 	if (!rootNode) {
+		Diag::Log("collect", "no third-person root node");
 		return false;
 	}
 
@@ -537,6 +585,20 @@ bool PortraitRenderer::Collect(bool& a_changed)
 	}
 
 	a_changed = setChanged || dataChanged;
+
+	Diag::Log("collect",
+		"faceNode={} geoms={} items={} dynamic={} faceVerts={} | skipped: noSkin={} notTriShape={} noBuffers={} format={} noShader={} dynData={} layout={} | hiddenHair={}",
+		stats_.faceNodeFound, stats_.geometries, items_.size(), stats_.dynamic, faceSourceVerts_,
+		stats_.noSkin, stats_.notTriShape, stats_.noBuffers, stats_.badFormat, stats_.noShader, stats_.badDynData,
+		stats_.noLayout, hiddenHairNames_.size());
+	if (stats_.badDynData > 0) {
+		Diag::Log("dyndata", "dynamic data rejected: dataSize={} vertexCount={} expected={} ptr={}",
+			stats_.lastDataSize, stats_.lastVertexCount, stats_.lastVertexCount * 16, stats_.lastDataPtr);
+	}
+	if (stats_.badFormat > 0) {
+		Diag::Log("format", "vertex format rejected: desc=0x{:016X}", stats_.lastBadDesc);
+	}
+
 	return !items_.empty() && faceSource_ != nullptr;
 }
 
@@ -558,6 +620,9 @@ void PortraitRenderer::Visit(RE::NiAVObject* a_obj, bool a_inFace, std::uint64_t
 
 	static const RE::BSFixedString faceNodeName{ "BSFaceGenNiNodeSkinned" };
 	const bool inFace = a_inFace || node->name == faceNodeName;
+	if (!a_inFace && inFace) {
+		stats_.faceNodeFound = true;
+	}
 
 	// 不顯示裝備時：臉部節點以外只往下找子節點（臉部節點不一定是根的直接子節點），不畫任何網格
 	if (!inFace && !Settings::GetSingleton()->showEquipment) {
@@ -579,6 +644,7 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 	if (!a_geom) {
 		return;
 	}
+	++stats_.geometries;
 
 	auto& geomData = a_geom->GetGeometryRuntimeData();
 
@@ -596,17 +662,20 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 		// 裝備/身體：只畫有蒙皮的網格。它們的頂點存放在綁定姿勢的模型空間，可以和頭部直接對齊。
 		// 沒有蒙皮的物件（背上的武器、箭袋等）掛在動畫骨骼上，位置無法在綁定姿勢下還原，略過。
 		if (!geomData.skinInstance) {
+			++stats_.noSkin;
 			return;
 		}
 	}
 
 	auto triShape = netimmerse_cast<RE::BSTriShape*>(a_geom);
 	if (!triShape) {
+		++stats_.notTriShape;
 		return;
 	}
 
 	auto rendererData = geomData.rendererData;
 	if (!rendererData || !rendererData->vertexBuffer || !rendererData->indexBuffer) {
+		++stats_.noBuffers;
 		return;
 	}
 
@@ -614,6 +683,8 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 	static_assert(sizeof(geomData.vertexDesc) == sizeof(std::uint64_t));
 	std::memcpy(&fmt.raw, &geomData.vertexDesc, sizeof(std::uint64_t));
 	if (!fmt.Has(VF_UV) || !fmt.Has(VF_NORMAL) || fmt.Stride() == 0) {
+		++stats_.badFormat;
+		stats_.lastBadDesc = fmt.raw;
 		return;
 	}
 
@@ -627,6 +698,7 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 	// --- 材質 ---
 	auto shaderProp = netimmerse_cast<RE::BSLightingShaderProperty*>(geomData.properties[RE::BSGeometry::States::kEffect].get());
 	if (!shaderProp || !shaderProp->material) {
+		++stats_.noShader;
 		return;
 	}
 	auto material = static_cast<RE::BSLightingShaderMaterialBase*>(shaderProp->material);
@@ -688,8 +760,13 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 		{
 			RE::BSSpinLockGuard guard(dynData.lock);
 			if (!dynData.dynamicData || dynData.dataSize < bytes) {
+				++stats_.badDynData;
+				stats_.lastDataSize = dynData.dataSize;
+				stats_.lastVertexCount = vertexCount;
+				stats_.lastDataPtr = dynData.dynamicData;
 				return;
 			}
+			++stats_.dynamic;
 			std::memcpy(cache.cpuCopy.data(), dynData.dynamicData, bytes);
 		}
 
@@ -729,6 +806,7 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 
 	item.layout = GetLayout(dynamic, fmt);
 	if (!item.layout) {
+		++stats_.noLayout;
 		return;
 	}
 
@@ -745,6 +823,7 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 void PortraitRenderer::UpdateFraming()
 {
 	if (!faceSource_ || faceSource_->cpuCopy.empty()) {
+		Diag::Log("framing", "no face mesh data for framing");
 		return;
 	}
 
@@ -765,6 +844,8 @@ void PortraitRenderer::UpdateFraming()
 	XMStoreFloat3(&ext, XMVectorSubtract(vmax, vmin));
 	headHeight_ = std::max({ ext.z, ext.x, 1.0f });
 	framingValid_ = true;
+	Diag::Log("framing", "head center=({:.1f},{:.1f},{:.1f}) extent=({:.1f},{:.1f},{:.1f})",
+		headCenter_.x, headCenter_.y, headCenter_.z, ext.x, ext.y, ext.z);
 }
 
 // ===========================================================================
@@ -827,6 +908,8 @@ void PortraitRenderer::RenderPortrait()
 	ID3D11SamplerState* samp = wrapSampler_.Get();
 	context_->PSSetSamplers(0, 1, &samp);
 
+	Diag::Log("render", "rendering {} meshes into {}x{} target", items_.size(), settings->renderSize, settings->renderSize);
+
 	for (const auto& item : items_) {
 		const XMMATRIX world = XMLoadFloat4x4(&item.world);
 
@@ -872,18 +955,32 @@ void PortraitRenderer::Composite(IDXGISwapChain* a_swapChain)
 
 	// 每幀取得並釋放後緩衝區參考，避免阻擋 ResizeBuffers（成本極低）
 	ComPtr<ID3D11Texture2D> backBuffer;
-	if (FAILED(a_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())))) {
+	if (const HRESULT hr = a_swapChain->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf())); FAILED(hr)) {
+		Diag::Log("composite", "GetBuffer failed hr=0x{:08X}", static_cast<std::uint32_t>(hr));
 		return;
 	}
 	D3D11_TEXTURE2D_DESC bbDesc{};
 	backBuffer->GetDesc(&bbDesc);
 
 	ComPtr<ID3D11RenderTargetView> bbRTV;
-	if (FAILED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, bbRTV.GetAddressOf()))) {
-		return;
+	if (const HRESULT hr = device_->CreateRenderTargetView(backBuffer.Get(), nullptr, bbRTV.GetAddressOf()); FAILED(hr)) {
+		// 後緩衝區可能是 TYPELESS 格式，改用明確的格式再試一次
+		D3D11_RENDER_TARGET_VIEW_DESC rtvDesc{};
+		rtvDesc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+		rtvDesc.Format = bbDesc.Format == DXGI_FORMAT_R10G10B10A2_TYPELESS ? DXGI_FORMAT_R10G10B10A2_UNORM :
+		                 bbDesc.Format == DXGI_FORMAT_B8G8R8A8_TYPELESS   ? DXGI_FORMAT_B8G8R8A8_UNORM :
+		                                                                   DXGI_FORMAT_R8G8B8A8_UNORM;
+		if (const HRESULT hr2 = device_->CreateRenderTargetView(backBuffer.Get(), &rtvDesc, bbRTV.GetAddressOf()); FAILED(hr2)) {
+			Diag::Log("composite", "CreateRenderTargetView failed hr=0x{:08X}/0x{:08X} format={}",
+				static_cast<std::uint32_t>(hr), static_cast<std::uint32_t>(hr2), static_cast<int>(bbDesc.Format));
+			return;
+		}
 	}
 
 	const float scale = static_cast<float>(bbDesc.Height) / 1080.0f;
+	Diag::Log("composite", "backbuffer {}x{} format={} -> drawing portrait at ({:.0f},{:.0f}) size {:.0f}",
+		bbDesc.Width, bbDesc.Height, static_cast<int>(bbDesc.Format),
+		settings->posX * bbDesc.Width, settings->posY * bbDesc.Height, std::round(settings->displaySize * scale));
 	const float px = std::round(settings->displaySize * scale);
 	const D3D11_VIEWPORT vp{
 		std::round(settings->posX * bbDesc.Width),

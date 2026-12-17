@@ -65,7 +65,7 @@ private:
 	bool CreateResources();
 	bool CreateTargets(int a_size);
 	bool HookPresent();
-	bool ShouldShow() const;
+	bool ShouldShow();
 	void HandleToggleKey();
 
 	bool Collect(bool& a_changed);
@@ -120,6 +120,26 @@ private:
 
 	// 戴假髮時要隱藏的原本頭髮（頭部零件的 editorID = 臉部節點下的網格名稱）
 	std::vector<std::string> hiddenHairNames_;
+
+	// 診斷統計（每次 Collect 重設）
+	struct CollectStats
+	{
+		bool          faceNodeFound{ false };
+		std::uint32_t geometries{ 0 };
+		std::uint32_t dynamic{ 0 };
+		std::uint32_t noSkin{ 0 };
+		std::uint32_t notTriShape{ 0 };
+		std::uint32_t noBuffers{ 0 };
+		std::uint32_t badFormat{ 0 };
+		std::uint32_t noShader{ 0 };
+		std::uint32_t badDynData{ 0 };
+		std::uint32_t noLayout{ 0 };
+		std::uint64_t lastBadDesc{ 0 };
+		std::uint64_t lastDataSize{ 0 };
+		std::uint64_t lastVertexCount{ 0 };
+		const void*   lastDataPtr{ nullptr };
+	} stats_;
+	std::string hideReason_;
 
 	std::uint64_t tick_{ 0 };
 	std::uint64_t lastSignature_{ 0 };

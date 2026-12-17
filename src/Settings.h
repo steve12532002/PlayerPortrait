@@ -31,6 +31,7 @@ struct Settings
 	Modifier toggleModifier{ Modifier::kCtrl };  // 預設 Ctrl + V
 	bool     hideWhenPaused{ true };
 	bool     chineseMenu{ false };           // 選單字型需支援中文才開啟
+	bool     debugLog{ true };               // 診斷記錄（排查問題用）
 
 	// [Appearance]
 	bool          showEquipment{ true };     // 顯示身上的裝備（含身體）

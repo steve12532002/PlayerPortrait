@@ -68,6 +68,7 @@ void Settings::Load()
 	toggleModifier = static_cast<Modifier>(std::clamp<long long>(ReadInt("General", "iToggleModifier", static_cast<int>(toggleModifier)), 0, 3));
 	hideWhenPaused = ReadBool("General", "bHideWhenPaused", hideWhenPaused);
 	chineseMenu = ReadBool("General", "bChineseMenu", chineseMenu);
+	debugLog = ReadBool("General", "bDebugLog", debugLog);
 
 	showEquipment = ReadBool("Appearance", "bShowEquipment", showEquipment);
 	hideHairWithWig = ReadBool("Appearance", "bHideHairWithWig", hideHairWithWig);
@@ -108,6 +109,7 @@ void Settings::Save() const
 	WriteInt("General", "iToggleModifier", static_cast<int>(toggleModifier));
 	WriteBool("General", "bHideWhenPaused", hideWhenPaused);
 	WriteBool("General", "bChineseMenu", chineseMenu);
+	WriteBool("General", "bDebugLog", debugLog);
 
 	WriteBool("Appearance", "bShowEquipment", showEquipment);
 	WriteBool("Appearance", "bHideHairWithWig", hideHairWithWig);
