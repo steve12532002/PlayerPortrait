@@ -587,8 +587,8 @@ bool PortraitRenderer::Collect(bool& a_changed)
 	a_changed = setChanged || dataChanged;
 
 	Diag::Log("collect",
-		"faceNode={} geoms={} items={} dynamic={} faceVerts={} | skipped: noSkin={} notTriShape={} noBuffers={} format={} noShader={} dynData={} layout={} | hiddenHair={}",
-		stats_.faceNodeFound, stats_.geometries, items_.size(), stats_.dynamic, faceSourceVerts_,
+		"faceNode={} geoms={} withBuffers={} items={} dynamic={} faceVerts={} | skipped: noSkin={} notTriShape={} noBuffers={} format={} noShader={} dynData={} layout={} | hiddenHair={}",
+		stats_.faceNodeFound, stats_.geometries, stats_.withBuffers, items_.size(), stats_.dynamic, faceSourceVerts_,
 		stats_.noSkin, stats_.notTriShape, stats_.noBuffers, stats_.badFormat, stats_.noShader, stats_.badDynData,
 		stats_.noLayout, hiddenHairNames_.size());
 	if (stats_.badDynData > 0) {
@@ -673,25 +673,72 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 		return;
 	}
 
-	auto rendererData = geomData.rendererData;
-	if (!rendererData || !rendererData->vertexBuffer || !rendererData->indexBuffer) {
-		++stats_.noBuffers;
-		return;
-	}
+	// --- 取得 GPU 緩衝區 ---
+	// 沒有蒙皮的網格：緩衝區在 BSGeometry::rendererData。
+	// 有蒙皮的網格（臉、身體、裝備）：rendererData 為空，緩衝區放在 NiSkinPartition 的每個分區裡，
+	// 各分區有自己的索引緩衝區，頂點緩衝區則共用整個網格的頂點。
+	struct BufferRange
+	{
+		ID3D11Buffer* vb;
+		ID3D11Buffer* ib;
+		std::uint32_t indexCount;
+	};
+	std::array<BufferRange, 32> ranges{};
+	std::size_t                 rangeCount = 0;
 
 	VertexFormat fmt;
 	static_assert(sizeof(geomData.vertexDesc) == sizeof(std::uint64_t));
 	std::memcpy(&fmt.raw, &geomData.vertexDesc, sizeof(std::uint64_t));
+
+	auto&         triData = triShape->GetTrishapeRuntimeData();
+	std::uint32_t vertexCount = triData.vertexCount;
+
+	if (auto rendererData = geomData.rendererData; rendererData && rendererData->vertexBuffer && rendererData->indexBuffer) {
+		ranges[rangeCount++] = {
+			reinterpret_cast<ID3D11Buffer*>(rendererData->vertexBuffer),
+			reinterpret_cast<ID3D11Buffer*>(rendererData->indexBuffer),
+			static_cast<std::uint32_t>(triData.triangleCount) * 3
+		};
+	} else if (geomData.skinInstance && geomData.skinInstance->skinPartition) {
+		auto skinPartition = geomData.skinInstance->skinPartition.get();
+		auto partitions = skinPartition->partitions.data();
+		const std::uint32_t count = std::min<std::uint32_t>(skinPartition->numPartitions, static_cast<std::uint32_t>(ranges.size()));
+		for (std::uint32_t i = 0; partitions && i < count; ++i) {
+			const auto& part = partitions[i];
+			auto        buff = part.buffData;
+			if (!buff || !buff->vertexBuffer || !buff->indexBuffer || part.triangles == 0) {
+				continue;
+			}
+			if (rangeCount == 0) {
+				std::uint64_t desc = 0;
+				std::memcpy(&desc, &buff->vertexDesc, sizeof(desc));
+				if (desc != 0) {
+					fmt.raw = desc;  // 分區的頂點格式才是實際 GPU 緩衝區的格式
+				}
+			}
+			ranges[rangeCount++] = {
+				reinterpret_cast<ID3D11Buffer*>(buff->vertexBuffer),
+				reinterpret_cast<ID3D11Buffer*>(buff->indexBuffer),
+				static_cast<std::uint32_t>(part.triangles) * 3
+			};
+		}
+		if (vertexCount == 0) {
+			vertexCount = skinPartition->vertexCount;
+		}
+	}
+
+	if (rangeCount == 0) {
+		++stats_.noBuffers;
+		return;
+	}
+	++stats_.withBuffers;
+
 	if (!fmt.Has(VF_UV) || !fmt.Has(VF_NORMAL) || fmt.Stride() == 0) {
 		++stats_.badFormat;
 		stats_.lastBadDesc = fmt.raw;
 		return;
 	}
-
-	auto& triData = triShape->GetTrishapeRuntimeData();
-	const std::uint32_t vertexCount = triData.vertexCount;
-	const std::uint32_t indexCount = static_cast<std::uint32_t>(triData.triangleCount) * 3;
-	if (vertexCount == 0 || indexCount == 0) {
+	if (vertexCount == 0) {
 		return;
 	}
 
@@ -704,10 +751,7 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 	auto material = static_cast<RE::BSLightingShaderMaterialBase*>(shaderProp->material);
 
 	DrawItem item;
-	item.staticVB = reinterpret_cast<ID3D11Buffer*>(rendererData->vertexBuffer);
-	item.indexBuffer = reinterpret_cast<ID3D11Buffer*>(rendererData->indexBuffer);
 	item.stride = fmt.Stride();
-	item.indexCount = indexCount;
 	item.diffuse = GetSRV(material->diffuseTexture.get());
 	// 有蒙皮的網格在遊戲中忽略自身節點變換（由骨骼決定位置），綁定姿勢下直接使用模型空間座標
 	if (geomData.skinInstance) {
@@ -811,13 +855,21 @@ void PortraitRenderer::AddGeometry(RE::BSGeometry* a_geom, bool a_inFace, std::u
 	}
 
 	MixPtr(a_signature, a_geom);
+	Mix(a_signature, rangeCount);
 	MixPtr(a_signature, item.diffuse);
 	MixPtr(a_signature, item.tintTex);
 	MixFloat(a_signature, item.tint[0]);
 	MixFloat(a_signature, item.tint[1]);
 	MixFloat(a_signature, item.tint[2]);
 
-	items_.push_back(item);
+	// 每個分區各畫一次（共用材質、位置緩衝區與世界矩陣）
+	for (std::size_t i = 0; i < rangeCount; ++i) {
+		DrawItem part = item;
+		part.staticVB = ranges[i].vb;
+		part.indexBuffer = ranges[i].ib;
+		part.indexCount = ranges[i].indexCount;
+		items_.push_back(part);
+	}
 }
 
 void PortraitRenderer::UpdateFraming()

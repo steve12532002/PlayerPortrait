@@ -22,13 +22,15 @@ jobs:
         with:
           arch: x64
 
-      # 執行器已預裝 vcpkg 於 VCPKG_INSTALLATION_ROOT；更新到最新以支援 git registry
+      # 執行器已預裝 vcpkg；固定在 vcpkg-configuration.json 的 baseline commit，
+      # 讓套件 ABI 雜湊每次都相同，二進位快取才能命中
       - name: Prepare vcpkg
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
-          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --unshallow 2>$null
-          git -C "$env:VCPKG_INSTALLATION_ROOT" pull --ff-only
+          $baseline = (Get-Content vcpkg-configuration.json | ConvertFrom-Json).'default-registry'.baseline
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --depth 1 origin $baseline
+          git -C "$env:VCPKG_INSTALLATION_ROOT" checkout --force FETCH_HEAD
           & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
           "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -38,19 +40,19 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
-          restore-keys: vcpkg-${{ runner.os }}-
+          key: vcpkg2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ github.run_id }}
+          restore-keys: vcpkg2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-
 
       - name: Configure
         run: cmake --preset release
 
       # 就算後面編譯失敗也保存套件快取，下次不必重編 CommonLib
       - name: Save vcpkg binaries
-        if: always() && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        if: always()
         uses: actions/cache/save@v4
         with:
           path: vcpkg-cache
-          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          key: vcpkg2-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}-${{ github.run_id }}
 
       - name: Build
         run: cmake --build --preset release

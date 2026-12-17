@@ -127,6 +127,7 @@ private:
 		bool          faceNodeFound{ false };
 		std::uint32_t geometries{ 0 };
 		std::uint32_t dynamic{ 0 };
+		std::uint32_t withBuffers{ 0 };
 		std::uint32_t noSkin{ 0 };
 		std::uint32_t notTriShape{ 0 };
 		std::uint32_t noBuffers{ 0 };
