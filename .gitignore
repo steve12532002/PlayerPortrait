@@ -1,0 +1,5 @@
+build/
+vcpkg_installed/
+baseline.txt*
+colorglass.txt
+build.log

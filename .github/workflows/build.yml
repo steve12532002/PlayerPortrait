@@ -1,0 +1,63 @@
+name: Build PlayerPortrait
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    # 固定使用 Visual Studio 2022 映像（CommonLibSSE-NG 以 MSVC 2022 建置最穩定）
+    runs-on: windows-2022
+
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # 設定 MSVC x64 開發環境（等同「x64 Native Tools Command Prompt」）
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 執行器已預裝 vcpkg 於 VCPKG_INSTALLATION_ROOT；更新到最新以支援 git registry
+      - name: Prepare vcpkg
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          git -C "$env:VCPKG_INSTALLATION_ROOT" fetch --unshallow 2>$null
+          git -C "$env:VCPKG_INSTALLATION_ROOT" pull --ff-only
+          & "$env:VCPKG_INSTALLATION_ROOT\bootstrap-vcpkg.bat" -disableMetrics
+          "VCPKG_ROOT=$env:VCPKG_INSTALLATION_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # 快取編譯好的套件（CommonLibSSE-NG 等），第二次起可省下大部分時間
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+
+      - name: Configure
+        run: cmake --preset release
+
+      - name: Build
+        run: cmake --build --preset release
+
+      # 打包成可直接用 MO2 / Vortex 安裝的 mod 結構
+      - name: Package mod
+        shell: pwsh
+        run: |
+          $out = "package/SKSE/Plugins"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item build/release/PlayerPortrait.dll $out
+          if (Test-Path build/release/PlayerPortrait.pdb) { Copy-Item build/release/PlayerPortrait.pdb $out }
+          Copy-Item dist/SKSE/Plugins/PlayerPortrait.ini $out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlayerPortrait
+          path: package/
+          if-no-files-found: error
