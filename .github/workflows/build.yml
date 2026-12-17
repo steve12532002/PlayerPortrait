@@ -46,6 +46,17 @@ jobs:
       - name: Build
         run: cmake --build --preset release
 
+      # 編譯失敗時印出相關 CommonLib 標頭，方便對照 API 名稱
+      - name: Dump CommonLib headers (on failure)
+        if: failure()
+        shell: pwsh
+        run: |
+          $inc = "build/release/vcpkg_installed/x64-windows-static-md/include/RE"
+          foreach ($f in "R/Renderer.h", "N/NiSourceTexture.h", "B/BSGraphics.h") {
+            $path = Join-Path $inc $f
+            if (Test-Path $path) { Write-Host "===== $f ====="; Get-Content $path }
+          }
+
       # 打包成可直接用 MO2 / Vortex 安裝的 mod 結構
       - name: Package mod
         shell: pwsh

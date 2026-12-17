@@ -61,14 +61,41 @@ namespace
 		return true;
 	}
 
-	// 注意：NiSourceTexture::rendererTexture / BSGraphics::Texture::resourceView 的成員名稱
-	// 依 CommonLibSSE-NG 版本可能略有不同，如編譯失敗請對照你使用的版本調整這裡。
+	// BSGraphics::Texture 在部分 CommonLib 版本只有前置宣告，因此直接依其記憶體配置讀取：
+	//   +0x00 ID3D11Texture2D*  texture
+	//   +0x08 std::uint64_t     unk08
+	//   +0x10 ID3D11ShaderResourceView* resourceView
 	ID3D11ShaderResourceView* GetSRV(RE::NiSourceTexture* a_tex)
 	{
 		if (!a_tex || !a_tex->rendererTexture) {
 			return nullptr;
 		}
-		return reinterpret_cast<ID3D11ShaderResourceView*>(a_tex->rendererTexture->resourceView);
+		auto raw = reinterpret_cast<void* const*>(a_tex->rendererTexture);
+		return static_cast<ID3D11ShaderResourceView*>(raw[2]);
+	}
+
+	// ---- 跨 CommonLib 版本取得渲染器資料 ----
+	// 新版：renderer->GetRuntimeData()；舊版：renderer->data 或 Renderer::GetRendererData()
+	template <class R>
+	auto* GetRendererData(R* a_renderer)
+	{
+		if constexpr (requires { a_renderer->GetRuntimeData(); }) {
+			return &a_renderer->GetRuntimeData();
+		} else if constexpr (requires { a_renderer->data; }) {
+			return &a_renderer->data;
+		} else {
+			return R::GetRendererData();
+		}
+	}
+
+	template <class D>
+	void* GetDevicePtr(D* a_data)
+	{
+		if constexpr (requires { a_data->forwarder; }) {
+			return reinterpret_cast<void*>(a_data->forwarder);
+		} else {
+			return reinterpret_cast<void*>(a_data->device);
+		}
 	}
 
 	// NiTransform（行向量 v' = R·v·s + t）→ DirectXMath 列向量矩陣
@@ -104,10 +131,14 @@ bool PortraitRenderer::Install()
 		return false;
 	}
 
-	auto& data = renderer->GetRuntimeData();
-	device_ = reinterpret_cast<ID3D11Device*>(data.forwarder);
-	context_ = reinterpret_cast<ID3D11DeviceContext*>(data.context);
-	swapChain_ = reinterpret_cast<IDXGISwapChain*>(data.renderWindows[0].swapChain);
+	auto data = GetRendererData(renderer);
+	if (!data) {
+		logger::error("Renderer data not available");
+		return false;
+	}
+	device_ = static_cast<ID3D11Device*>(GetDevicePtr(data));
+	context_ = reinterpret_cast<ID3D11DeviceContext*>(data->context);
+	swapChain_ = reinterpret_cast<IDXGISwapChain*>(data->renderWindows[0].swapChain);
 
 	if (!device_ || !context_ || !swapChain_) {
 		logger::error("D3D11 device/context/swapchain missing");
